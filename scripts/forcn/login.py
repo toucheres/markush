@@ -217,6 +217,19 @@ async def crawl_detail_docs(page, args: argparse.Namespace, search_result: dict[
 				});
 			}
 
+			async function fetchSignedFileInfos(node, payload) {
+				const add = node.additionalData || {};
+				if (!add.rid) return null;
+				const filePayload = {
+					zhuanlisqh: payload.zhuanlisqh || zhuanlisqh,
+					rid: add.rid,
+					ds: add.ds || payload.ds || '',
+					wenjiandm: add.wenjiandm || payload.wenjiandm || ''
+				};
+				const resp = await apiPost('/api/view/gn/fetch-file-infos', filePayload);
+				return {payload: filePayload, response: resp};
+			}
+
 			function leafPayload(node) {
 				const url = node.url || '';
 				const payload = {};
@@ -283,10 +296,18 @@ async def crawl_detail_docs(page, args: argparse.Namespace, search_result: dict[
 					if ((!resp.data || resp.data.code !== 200 || !resp.data.data) && !payload.zhuanlisqh) {
 						resp = await apiPost(node.url, {...payload, zhuanlisqh});
 					}
-					const item = {path: nodePath, node, payload, response: resp};
+					let fileInfo = null;
+					if (node.additionalData && Object.keys(node.additionalData).length > 0) {
+						fileInfo = await fetchSignedFileInfos(node, {...payload, zhuanlisqh});
+					}
+					const item = {path: nodePath, node, payload, response: resp, fileInfo};
 					details.push(item);
 					if (resp.data && resp.data.code === 200) {
-						collectFilesFromDetail(nodePath, node, resp.data.data, files);
+						const detailData = resp.data.data || {};
+						if (fileInfo && fileInfo.response && fileInfo.response.data && fileInfo.response.data.code === 200 && fileInfo.response.data.data) {
+							detailData.fileInfos = fileInfo.response.data.data;
+						}
+						collectFilesFromDetail(nodePath, node, detailData, files);
 					} else {
 						errors.push({path: nodePath, nodeId: node.nodeId, url: node.url, status: resp.status, data: resp.data});
 					}
