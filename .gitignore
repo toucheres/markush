@@ -22,3 +22,8 @@ markush_pdf_paths.txt
 *.llm.json
 .DS_Store
 Thumbs.db
+**/out
+**/*.har
+**/.cpquery-browser
+scripts/forcn/cpquery.cponline.cnipa.gov.cn
+scripts/forcn/cponline.cnipa.gov.cn
