@@ -520,14 +520,16 @@ async def run_browser_search(args: argparse.Namespace) -> None:
 			cached_token = cached_session.get("ACCESS_TOKEN")
 			if cached_token:
 				print(f"检测到本地会话缓存，尝试复用：{args.session_file}")
-				await page.goto(BASE_URL, wait_until="domcontentloaded")
-				await page.evaluate(
-					"""session => {
+				await context.add_init_script(
+					"""
+					(() => {
+						const session = __SESSION__;
+						if (location.origin !== __BASE_URL__) return;
 						for (const [key, value] of Object.entries(session)) {
 							if (value) localStorage.setItem(key, value);
 						}
-					}""",
-					cached_session,
+					})();
+					""".replace("__SESSION__", json.dumps(cached_session, ensure_ascii=False)).replace("__BASE_URL__", json.dumps(BASE_URL))
 				)
 
 		token, user_type, user_id = await ensure_login(page)
