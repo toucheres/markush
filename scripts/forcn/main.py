@@ -13,6 +13,9 @@ Examples:
 	python scripts/forcn/login.py har
 	python scripts/forcn/login.py search --application 2010101995057
 	python scripts/forcn/login.py replay-har --index 23
+
+Login sessions are cached in ``scripts/forcn/.cpquery-session.json`` by default.
+Use ``--no-session-cache`` to force a fresh login.
 """
 
 from __future__ import annotations
@@ -32,6 +35,7 @@ from urllib.error import HTTPError, URLError
 ROOT = Path(__file__).resolve().parent
 HAR_PATH = ROOT / "cpquery.cponline.cnipa.gov.cn.har"
 OUT_DIR = ROOT / "out"
+SESSION_PATH = ROOT / ".cpquery-session.json"
 BASE_URL = "https://cpquery.cponline.cnipa.gov.cn"
 INDEX_URL = f"{BASE_URL}/chinesepatent/index"
 SSO_URL = (
@@ -50,6 +54,40 @@ def safe_filename(value: str, fallback: str = "file") -> str:
 
 def load_har(path: Path = HAR_PATH) -> dict[str, Any]:
 	return json.loads(path.read_text(encoding="utf-8"))
+
+
+def load_session(path: Path) -> dict[str, str]:
+	if not path.exists():
+		return {}
+	try:
+		data = json.loads(path.read_text(encoding="utf-8"))
+	except (OSError, json.JSONDecodeError):
+		return {}
+	return {key: str(value) for key, value in data.items() if value}
+
+
+def save_session(path: Path, token: str, user_type: str, user_id: str) -> None:
+	if not token:
+		return
+	path.write_text(
+		json.dumps(
+			{
+				"ACCESS_TOKEN": token,
+				"USER_TYPE": user_type,
+				"USER_ID": user_id,
+			},
+			ensure_ascii=False,
+			indent=2,
+		),
+		encoding="utf-8",
+	)
+
+
+def clear_session(path: Path) -> None:
+	try:
+		path.unlink(missing_ok=True)
+	except OSError:
+		pass
 
 
 def header_dict(headers: list[dict[str, str]]) -> dict[str, str]:
@@ -408,48 +446,39 @@ async def run_browser_search(args: argparse.Namespace) -> None:
 				await page.wait_for_timeout(500)
 		return default
 
-	user_data_dir = Path(args.user_data_dir).resolve()
-	user_data_dir.mkdir(parents=True, exist_ok=True)
-	OUT_DIR.mkdir(parents=True, exist_ok=True)
-
-	async with async_playwright() as p:
-		launch_args = dict(
-			user_data_dir=str(user_data_dir),
-			headless=args.headless,
-			viewport={"width": 1365, "height": 900},
-			args=["--disable-blink-features=AutomationControlled"],
-		)
-		try:
-			context = await p.chromium.launch_persistent_context(channel="msedge", **launch_args)
-		except Exception:
-			context = await p.chromium.launch_persistent_context(**launch_args)
-
-		page = context.pages[0] if context.pages else await context.new_page()
-		await page.goto(INDEX_URL, wait_until="domcontentloaded")
-		await wait_until_page_stable(page)
-
-		token = await local_storage_get(page, "ACCESS_TOKEN")
-		if not token:
-			print("未检测到 ACCESS_TOKEN，已打开登录页。请在浏览器中完成登录。")
+	async def ensure_login(page, force_login: bool = False) -> tuple[str, str, str]:
+		if force_login:
 			await page.goto(SSO_URL, wait_until="domcontentloaded")
-			try:
-				await page.wait_for_function(
-					"() => location.origin === 'https://cpquery.cponline.cnipa.gov.cn' && localStorage.getItem('ACCESS_TOKEN')",
-					timeout=args.login_timeout * 1000,
-				)
-			except PlaywrightTimeoutError:
-				await context.close()
-				raise SystemExit("登录等待超时：请确认已完成 SSO 登录并跳回 cpquery。")
+		else:
+			await page.goto(INDEX_URL, wait_until="domcontentloaded")
+			await wait_until_page_stable(page)
+			token = await local_storage_get(page, "ACCESS_TOKEN")
+			if token:
+				await page.goto(INDEX_URL, wait_until="networkidle")
+				await wait_until_page_stable(page)
+				user_type = await local_storage_get(page, "USER_TYPE", "USER_RZ_ZIRANREN") or "USER_RZ_ZIRANREN"
+				user_id = await local_storage_get(page, "USER_ID")
+				return token, user_type, user_id
 
+		print("未检测到可用 ACCESS_TOKEN，已打开登录页。请在浏览器中完成登录。")
+		if not force_login:
+			await page.goto(SSO_URL, wait_until="domcontentloaded")
+		try:
+			await page.wait_for_function(
+				"() => location.origin === 'https://cpquery.cponline.cnipa.gov.cn' && localStorage.getItem('ACCESS_TOKEN')",
+				timeout=args.login_timeout * 1000,
+			)
+		except PlaywrightTimeoutError:
+			raise SystemExit("登录等待超时：请确认已完成 SSO 登录并跳回 cpquery。")
 		await page.goto(INDEX_URL, wait_until="networkidle")
 		await wait_until_page_stable(page)
 		token = await local_storage_get(page, "ACCESS_TOKEN")
 		user_type = await local_storage_get(page, "USER_TYPE", "USER_RZ_ZIRANREN") or "USER_RZ_ZIRANREN"
 		user_id = await local_storage_get(page, "USER_ID")
-		print(f"已登录：ACCESS_TOKEN={'yes' if token else 'no'}, USER_TYPE={user_type}, USER_ID={user_id or '-'}")
+		return token, user_type, user_id
 
-		payload = search_payload(args)
-		result = await page.evaluate(
+	async def run_public_search(page, payload: dict[str, Any], token: str, user_type: str, user_id: str) -> dict[str, Any]:
+		return await page.evaluate(
 			"""async ({path, payload, token, userType, userId}) => {
 				const headers = {'Content-Type': 'application/json;charset=UTF-8'};
 				if (token) headers.Authorization = `Bearer ${token}`;
@@ -468,6 +497,56 @@ async def run_browser_search(args: argparse.Namespace) -> None:
 			}""",
 			{"path": PUBLIC_SEARCH_PATH, "payload": payload, "token": token, "userType": user_type, "userId": user_id},
 		)
+
+	user_data_dir = Path(args.user_data_dir).resolve()
+	user_data_dir.mkdir(parents=True, exist_ok=True)
+	OUT_DIR.mkdir(parents=True, exist_ok=True)
+
+	async with async_playwright() as p:
+		launch_args = dict(
+			user_data_dir=str(user_data_dir),
+			headless=args.headless,
+			viewport={"width": 1365, "height": 900},
+			args=["--disable-blink-features=AutomationControlled"],
+		)
+		try:
+			context = await p.chromium.launch_persistent_context(channel="msedge", **launch_args)
+		except Exception:
+			context = await p.chromium.launch_persistent_context(**launch_args)
+
+		page = context.pages[0] if context.pages else await context.new_page()
+		if not getattr(args, "no_session_cache", False):
+			cached_session = load_session(Path(args.session_file))
+			cached_token = cached_session.get("ACCESS_TOKEN")
+			if cached_token:
+				print(f"检测到本地会话缓存，尝试复用：{args.session_file}")
+				await page.goto(BASE_URL, wait_until="domcontentloaded")
+				await page.evaluate(
+					"""session => {
+						for (const [key, value] of Object.entries(session)) {
+							if (value) localStorage.setItem(key, value);
+						}
+					}""",
+					cached_session,
+				)
+
+		token, user_type, user_id = await ensure_login(page)
+		print(f"已登录：ACCESS_TOKEN={'yes' if token else 'no'}, USER_TYPE={user_type}, USER_ID={user_id or '-'}")
+
+		payload = search_payload(args)
+		result = await run_public_search(page, payload, token, user_type, user_id)
+		if result.get("status") == 401:
+			print("缓存或当前 ACCESS_TOKEN 已失效，清理缓存后重新登录并重试。")
+			if not getattr(args, "no_session_cache", False):
+				clear_session(Path(args.session_file))
+			await page.evaluate("localStorage.removeItem('ACCESS_TOKEN'); localStorage.removeItem('USER_ID'); localStorage.removeItem('USER_TYPE');")
+			token, user_type, user_id = await ensure_login(page, force_login=True)
+			print(f"重新登录：ACCESS_TOKEN={'yes' if token else 'no'}, USER_TYPE={user_type}, USER_ID={user_id or '-'}")
+			result = await run_public_search(page, payload, token, user_type, user_id)
+
+		if result.get("status") != 401 and token and not getattr(args, "no_session_cache", False):
+			save_session(Path(args.session_file), token, user_type, user_id)
+			print(f"会话已缓存：{args.session_file}")
 
 		out_path = Path(args.output) if args.output else OUT_DIR / f"publicSearch-{args.application}.json"
 		out_path.parent.mkdir(parents=True, exist_ok=True)
@@ -504,6 +583,8 @@ def build_parser() -> argparse.ArgumentParser:
 	search.add_argument("--sort-type", default="")
 	search.add_argument("--output", default="")
 	search.add_argument("--user-data-dir", default=str(ROOT / ".cpquery-browser"))
+	search.add_argument("--session-file", default=str(SESSION_PATH), help="local ACCESS_TOKEN cache file")
+	search.add_argument("--no-session-cache", action="store_true", help="do not read/write local ACCESS_TOKEN cache")
 	search.add_argument("--login-timeout", type=int, default=180)
 	search.add_argument("--headless", action="store_true")
 	search.add_argument("--detail-docs", action="store_true", help="crawl detail page tree and examination document file URLs")
