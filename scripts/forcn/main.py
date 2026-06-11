@@ -323,11 +323,34 @@ async def crawl_detail_docs(page, args: argparse.Namespace, search_result: dict[
 			const details = [];
 			const files = [];
 			const errors = [];
+			const treeResponses = [];
 
 			async function visit(node, names, depth) {
 				const nodePath = [...names, node.name || node.label || node.nodeId].filter(Boolean).join(' / ');
 				if (depth > 12) return;
-				if (!node.url) return;
+				// Handle leaf nodes that have additionalData (rid) but no url – e.g. 申请文件 / 中间文件 children
+				if (node.isLeaf && !node.url) {
+					const add = node.additionalData || {};
+					let fileInfo = null;
+					if (add.rid) {
+						fileInfo = await fetchSignedFileInfos(node, {zhuanlisqh});
+					}
+					const item = {path: nodePath, node, payload: {rid: add.rid || ''}, response: null, fileInfo};
+					details.push(item);
+					if (fileInfo && fileInfo.response && fileInfo.response.data && fileInfo.response.data.code === 200 && fileInfo.response.data.data) {
+						const detailData = {fileInfos: fileInfo.response.data.data};
+						collectFilesFromDetail(nodePath, node, detailData, files);
+					} else {
+						errors.push({path: nodePath, nodeId: node.nodeId, url: '(fetch-file-infos)', status: fileInfo ? fileInfo.response.status : -1, data: fileInfo ? fileInfo.response.data : null});
+					}
+					return;
+				}
+				if (!node.url) {
+					if (Array.isArray(node.children)) {
+						for (const child of node.children) await visit(child, [...names, node.name || node.label || node.nodeId], depth + 1);
+					}
+					return;
+				}
 				if (node.isLeaf) {
 					const payload = leafPayload(node);
 					let resp = await apiPost(node.url, payload);
@@ -353,6 +376,7 @@ async def crawl_detail_docs(page, args: argparse.Namespace, search_result: dict[
 				}
 
 				const resp = await apiPost(node.url, childPayload(node));
+				treeResponses.push({path: nodePath, node, payload: childPayload(node), response: resp});
 				if (!resp.data || resp.data.code !== 200 || !Array.isArray(resp.data.data)) {
 					errors.push({path: nodePath, nodeId: node.nodeId, url: node.url, status: resp.status, data: resp.data});
 					return;
@@ -362,7 +386,7 @@ async def crawl_detail_docs(page, args: argparse.Namespace, search_result: dict[
 
 			const roots = rootResp.data && rootResp.data.data ? rootResp.data.data : [];
 			for (const node of roots) await visit(node, [], 0);
-			return {zhuanlisqh, anjianbh, root: rootResp, details, files, errors};
+			return {zhuanlisqh, anjianbh, root: rootResp, treeResponses, details, files, errors};
 		}""",
 		{"zhuanlisqh": zhuanlisqh, "anjianbh": anjianbh, "token": token, "userType": user_type, "userId": user_id, "fetchFilePath": FETCH_FILE_PATH},
 	)
@@ -536,8 +560,18 @@ async def run_browser_search(args: argparse.Namespace) -> None:
 		print(f"已登录：ACCESS_TOKEN={'yes' if token else 'no'}, USER_TYPE={user_type}, USER_ID={user_id or '-'}")
 
 		payload = search_payload(args)
-		result = await run_public_search(page, payload, token, user_type, user_id)
-		if result.get("status") == 401:
+		result = None
+		for search_attempt in range(4):
+			result = await run_public_search(page, payload, token, user_type, user_id)
+			if result.get("status") not in (401, 404):
+				break
+			if result.get("status") == 404 and search_attempt < 3:
+				print(f"搜索返回 404 (可能 Nginx 间歇错误)，重试 {search_attempt + 1}/3 ...")
+				await page.goto(INDEX_URL, wait_until="domcontentloaded")
+				await page.wait_for_timeout(2000)
+				continue
+			break
+		if result and result.get("status") == 401:
 			print("缓存或当前 ACCESS_TOKEN 已失效，清理缓存后重新登录并重试。")
 			if not getattr(args, "no_session_cache", False):
 				clear_session(Path(args.session_file))
