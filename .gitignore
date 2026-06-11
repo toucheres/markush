@@ -28,3 +28,6 @@ Thumbs.db
 **/.cpquery-session.json
 scripts/forcn/cpquery.cponline.cnipa.gov.cn
 scripts/forcn/cponline.cnipa.gov.cn
+scripts/forus/websrc
+**/probe-result.json
+scripts/forus/downloads
