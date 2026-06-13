@@ -16,7 +16,18 @@ BASE_URL = "https://data.uspto.gov"
 SEARCH_PATH = "/ui/patent/applications/search"
 DETAIL_PATH = "/ui/patent/applications/{application_number}"
 DOCUMENTS_PATH = "/ui/patent/applications/{application_number}/documents"
-DEFAULT_TIMEOUT = 60
+DEFAULT_TIMEOUT = 30
+
+
+# ---------------------------------------------------------------------------
+#  force-flush  — 确保每条 print 立即出现在终端，不会因为缓冲让用户以为卡死
+# ---------------------------------------------------------------------------
+_print = print
+
+
+def print(*args, **kwargs) -> None:  # type: ignore[no-redef]
+	_print(*args, **kwargs)
+	sys.stdout.flush()
 
 
 @dataclass
@@ -155,6 +166,23 @@ def infer_application_number(search_payload: Any) -> str | None:
 	if isinstance(value, str) and value.strip():
 		return value.replace("/", "")
 	return None
+
+
+def extract_application_numbers(search_payload: Any) -> list[str]:
+	"""Extract all application numbers from a search result payload."""
+	if not isinstance(search_payload, dict):
+		return []
+	bag = search_payload.get("patentFileWrapperDataBag")
+	if not isinstance(bag, list):
+		return []
+	numbers: list[str] = []
+	for item in bag:
+		if not isinstance(item, dict):
+			continue
+		value = item.get("applicationNumberText")
+		if isinstance(value, str) and value.strip():
+			numbers.append(value.replace("/", ""))
+	return numbers
 
 
 def safe_name(value: str) -> str:
@@ -301,7 +329,9 @@ def parse_args() -> argparse.Namespace:
 	parser.add_argument("--download", action="store_true", help="Download files from documents endpoint")
 	parser.add_argument("--download-dir", default="scripts/forus/downloads", help="Download base directory")
 	parser.add_argument("--download-mime", action="append", default=[], help="Limit downloads by mime type, e.g. PDF or XML")
-	parser.add_argument("--max-downloads", type=int, default=0, help="Maximum files to download, 0 means no limit")
+	parser.add_argument("--max-downloads", type=int, default=0, help="Maximum files to download per application, 0 means no limit")
+	parser.add_argument("--max-results", type=int, default=0, help="Maximum search results to process, 0 means no limit")
+	parser.add_argument("--batch", action="store_true", help="Process all search results (same as --max-results 0)")
 	return parser.parse_args()
 
 
@@ -311,13 +341,78 @@ def load_cookie(args: argparse.Namespace) -> str:
 	return args.cookie.strip()
 
 
+def process_one_application(
+	application_number: str,
+	headers: dict[str, str],
+	args: argparse.Namespace,
+	results: list[dict[str, Any]],
+) -> None:
+	"""Fetch detail, documents and optionally download files for a single application."""
+	print(f"    → 获取详情 {application_number} ...")
+	detail_url = f"{BASE_URL}{DETAIL_PATH.format(application_number=application_number)}"
+	detail_result = http_json_request(
+		url=detail_url,
+		method="GET",
+		headers=headers,
+		timeout=args.timeout,
+	)
+	print(f"--- Application {application_number} detail ---")
+	print_result(detail_result)
+	results.append(detail_result.__dict__)
+
+	print(f"    → 获取文档列表 {application_number} ...")
+	documents_url = f"{BASE_URL}{DOCUMENTS_PATH.format(application_number=application_number)}"
+	documents_result = http_json_request(
+		url=documents_url,
+		method="GET",
+		headers=headers,
+		timeout=args.timeout,
+	)
+	print(f"--- Application {application_number} documents ---")
+	print_result(documents_result)
+	results.append(documents_result.__dict__)
+
+	if args.download and documents_result.ok:
+		download_dir = Path(args.download_dir) / application_number
+		selected_mimes = {item.upper() for item in args.download_mime}
+		download_items = collect_downloads(documents_result.payload)
+		if selected_mimes:
+			download_items = [
+				(document, option)
+				for document, option in download_items
+				if str(option.get("mimeTypeIdentifier") or "").upper() in selected_mimes
+			]
+		if args.max_downloads > 0:
+			download_items = download_items[: args.max_downloads]
+		if not download_items:
+			print(f"\nNo matching download items for {application_number}.")
+		else:
+			for index, (document, option) in enumerate(download_items, start=1):
+				download_url = str(option.get("downloadUrl"))
+				file_name = build_download_filename(document, option, index)
+				destination = download_dir / file_name
+				result = download_binary(download_url, destination, headers=headers, timeout=args.timeout)
+				print()
+				print_result(result)
+				results.append(result.__dict__)
+
+
 def main() -> int:
 	args = parse_args()
 	cookie = load_cookie(args)
 	headers = build_headers(cookie=cookie)
 
+	# ---- 兜底超时：防止 TCP 握手阶段无限等待 ----
+	socket.setdefaulttimeout(args.timeout)
+
 	search_payload = default_search_payload(args.query, args.application_number, args.limit)
 	results: list[dict[str, Any]] = []
+
+	print(f"正在搜索 USPTO Patent File Wrapper ...")
+	print(f"  关键词: {args.query or '(无)'}")
+	print(f"  申请号: {args.application_number or '(无)'}")
+	print(f"  返回条数: {args.limit}")
+	print(f"  请求 URL: {BASE_URL}{SEARCH_PATH}")
 
 	search_result = http_json_request(
 		url=f"{BASE_URL}{SEARCH_PATH}",
@@ -326,58 +421,31 @@ def main() -> int:
 		headers=headers,
 		timeout=args.timeout,
 	)
+	print("--- Search 结果 ---")
 	print_result(search_result)
 	results.append(search_result.__dict__)
 
-	application_number = args.application_number or infer_application_number(search_result.payload)
-	if not application_number:
+	# Determine which application numbers to process.
+	if args.application_number:
+		# Single application mode — exact lookup, backward compatible.
+		application_numbers = [args.application_number]
+	else:
+		# Batch mode — extract all application numbers from search results.
+		all_numbers = extract_application_numbers(search_result.payload)
+		if args.max_results > 0:
+			application_numbers = all_numbers[: args.max_results]
+		else:
+			application_numbers = all_numbers
+
+	if not application_numbers:
 		print("\nNo application number available for detail/documents probe.")
 	else:
-		detail_url = f"{BASE_URL}{DETAIL_PATH.format(application_number=application_number)}"
-		detail_result = http_json_request(
-			url=detail_url,
-			method="GET",
-			headers=headers,
-			timeout=args.timeout,
-		)
-		print()
-		print_result(detail_result)
-		results.append(detail_result.__dict__)
-
-		documents_url = f"{BASE_URL}{DOCUMENTS_PATH.format(application_number=application_number)}"
-		documents_result = http_json_request(
-			url=documents_url,
-			method="GET",
-			headers=headers,
-			timeout=args.timeout,
-		)
-		print()
-		print_result(documents_result)
-		results.append(documents_result.__dict__)
-
-		if args.download and documents_result.ok:
-			download_dir = Path(args.download_dir) / application_number
-			selected_mimes = {item.upper() for item in args.download_mime}
-			download_items = collect_downloads(documents_result.payload)
-			if selected_mimes:
-				download_items = [
-					(document, option)
-					for document, option in download_items
-					if str(option.get("mimeTypeIdentifier") or "").upper() in selected_mimes
-				]
-			if args.max_downloads > 0:
-				download_items = download_items[: args.max_downloads]
-			if not download_items:
-				print("\nNo matching download items.")
-			else:
-				for index, (document, option) in enumerate(download_items, start=1):
-					download_url = str(option.get("downloadUrl"))
-					file_name = build_download_filename(document, option, index)
-					destination = download_dir / file_name
-					result = download_binary(download_url, destination, headers=headers, timeout=args.timeout)
-					print()
-					print_result(result)
-					results.append(result.__dict__)
+		total = len(application_numbers)
+		for idx, application_number in enumerate(application_numbers, start=1):
+			print(f"\n{'=' * 60}")
+			print(f"Processing {idx}/{total}: {application_number}")
+			print(f"{'=' * 60}")
+			process_one_application(application_number, headers, args, results)
 
 	if args.save_json:
 		output_path = Path(args.save_json)
