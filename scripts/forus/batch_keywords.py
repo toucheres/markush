@@ -78,8 +78,55 @@ KNOWN_COMPOUND_ABBREV: set[str] = {
 }
 
 
+def _strip_prefixes(text: str) -> str:
+	"""Strip common non-keyword prefixes from a line or cell."""
+	# "关键词：" "关键词:" "关键词"
+	text = re.sub(r'^关键词[：:]\s*', '', text)
+	# "核心检索关键词：" etc
+	text = re.sub(r'^核心检索关键词[：:]\s*', '', text)
+	# "辅助检索：" etc
+	text = re.sub(r'^辅助检索[：:]\s*', '', text)
+	# Numbered headers: "1. " "20. "
+	text = re.sub(r'^\d+\.\s*', '', text)
+	return text.strip()
+
+
+def _is_pure_chinese(text: str) -> bool:
+	"""True if text has no ASCII letters — useless for USPTO English search."""
+	return not bool(re.search(r'[a-zA-Z]', text))
+
+
+def _extract_parenthesized(text: str) -> list[str]:
+	"""Extract English content from within Chinese/Eastern parentheses.
+
+	'免疫检查点（Immune Checkpoint）' → ['Immune Checkpoint']
+	'TROP-2（滋养层细胞表面抗原2）' → []  (inner is Chinese, skip)
+	"""
+	extra: list[str] = []
+	# Fullwidth （...）
+	for m in re.finditer(r'（([^）]*)）', text):
+		inner = m.group(1).strip()
+		# Only keep if inner contains English letters
+		if re.search(r'[a-zA-Z]{2,}', inner):
+			# Further split by / or , inside parens: "Sacituzumab Govitecan, SG / Trodelvy"
+			for part in re.split(r'\s*[,/]\s*', inner):
+				part = part.strip()
+				if len(part) >= 2 and re.search(r'[a-zA-Z]', part):
+					extra.append(part)
+	# Halfwidth (...)
+	for m in re.finditer(r'\(([^)]+)\)', text):
+		inner = m.group(1).strip()
+		if re.search(r'[a-zA-Z]{2,}', inner) and len(inner) >= 3:
+			for part in re.split(r'\s*[,/]\s*', inner):
+				part = part.strip()
+				if len(part) >= 2 and re.search(r'[a-zA-Z]', part):
+					extra.append(part)
+	return extra
+
+
 def _clean_word(w: str) -> str:
-	"""Strip punctuation and return meaningful word."""
+	"""Strip punctuation, prefixes and return meaningful word."""
+	w = _strip_prefixes(w)
 	w = w.strip().strip("'\".。,，;；:：!！?？()（）[]【】{}《》<>/\\|")
 	w = re.sub(r"\s+", " ", w)
 	return w
@@ -97,6 +144,10 @@ def _is_good_keyword(w: str) -> bool:
 		return False
 	if re.match(r"^[A-Z]{2,3}$", w):
 		return False
+	# Pure Chinese with no Latin letters — can't match USPTO, but keep short ones
+	# (drug names like 泽布替尼 might appear in English patents)
+	if _is_pure_chinese(w) and len(w) > 15:
+		return False
 	if re.match(r"^\d", w) and len(w) <= 10:
 		return True
 	if w.upper() in KNOWN_COMPOUND_ABBREV:
@@ -106,7 +157,8 @@ def _is_good_keyword(w: str) -> bool:
 
 def _split_cell(cell: str) -> list[str]:
 	"""Split a table cell by common Chinese/English delimiters."""
-	# 先按双空格分割，再按单分隔符分割
+	# 先预处理前缀
+	cell = _strip_prefixes(cell)
 	parts: list[str] = []
 	for chunk in re.split(r" {2,}", cell):
 		for sub in re.split(r"[；;,;、，\n]", chunk):
@@ -115,8 +167,14 @@ def _split_cell(cell: str) -> list[str]:
 			sub = re.sub(r"\([^)]*$", "", sub).strip()
 			# 去掉不成对的方括号
 			sub = re.sub(r"\[[^\]]*$", "", sub).strip()
+			# 去掉不成对的全角括号
+			sub = re.sub(r"（[^）]*$", "", sub).strip()
 			if sub and len(sub) >= 3:
 				parts.append(sub)
+			# 从括号中提取英文内容：免疫检查点（Immune Checkpoint）→ Immune Checkpoint
+			for extra in _extract_parenthesized(sub):
+				if extra and len(extra) >= 2:
+					parts.append(extra)
 	return parts
 
 
@@ -136,6 +194,9 @@ def extract_keywords_from_md(md_path: Path) -> list[str]:
 			continue
 		if line.startswith("来源"):
 			continue
+		# 标题行（文档元信息）直接跳过
+		if re.match(r"^标题[：:]", line):
+			continue
 
 		# Markdown 表格行: 按 | 拆分单元格
 		if line.startswith("|") and line.endswith("|"):
@@ -152,7 +213,12 @@ def extract_keywords_from_md(md_path: Path) -> list[str]:
 					raw.append(kw)
 			continue
 
-		# 非表格行
+		# 非表格行 — 先检查是否是纯中文章节标题 (无用)
+		if re.match(r"^\d+\.\s*[^a-zA-Z]*$", line):
+			# 整行是 "1. 羊毛甾醇14α-脱甲基酶" 等形式，没有英文 → 跳过
+			# 但 "20. TROP-2" 有英文 → 保留
+			continue
+
 		for kw in _split_cell(line):
 			raw.append(kw)
 
@@ -239,6 +305,11 @@ def _run_one_keyword(
 		"--timeout", str(args.timeout),
 		"--concurrency", "1",  # 每个关键词内部不并发，外层已并发
 	]
+	# 医药专利过滤
+	if args.medical_only:
+		cmd += ["--medical-only"]
+	for cpc_code in (args.cpc or []):
+		cmd += ["--cpc", cpc_code]
 	if args.cookie:
 		cmd += ["--cookie", args.cookie]
 	if args.cookie_file:
@@ -360,6 +431,9 @@ def main() -> int:
 	parser.add_argument("--proxy-file", help="File with proxies")
 	parser.add_argument("--use-free-proxies", action="store_true", help="Use free proxy pool")
 	parser.add_argument("--keywords", default="", help="Comma-separated manual keyword list (overrides file)")
+	parser.add_argument("--medical-only", action="store_true", help="Limit to medical/pharma patents (11 CPC wildcards)")
+	parser.add_argument("--cpc", action="append", default=[],
+		help="CPC classification filter (repeatable). Auto-appends * wildcard. e.g. --cpc A61K --cpc C07D")
 	args = parser.parse_args()
 
 	# ---- Resolve keywords ----
@@ -454,6 +528,8 @@ def main() -> int:
 	print(f"\n开始批量爬取: {total} 个关键词, {workers} 并发")
 	print(f"  搜索条数/关键词: {args.limit}")
 	print(f"  处理专利数/关键词: {'全部' if args.max_results == 0 else args.max_results}")
+	print(f"  医药专利过滤: {'是 (A61K*/C07D*等11项)' if args.medical_only else '否'}")
+	print(f"  自定义 CPC: {args.cpc if args.cpc else '(无)'}")
 	print(f"  超时/关键词: {args.keyword_timeout}s")
 	print(f"  输出根目录: {RUNS_DIR}")
 	print()

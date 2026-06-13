@@ -22,9 +22,51 @@ DETAIL_PATH = "/ui/patent/applications/{application_number}"
 DOCUMENTS_PATH = "/ui/patent/applications/{application_number}/documents"
 DEFAULT_TIMEOUT = 30
 
+# 标准 facets — 必须非空,否则 CPC/ArtUnit 过滤会被 WAF 拦截
+STANDARD_FACETS = [
+	"applicationMetaData.applicationTypeLabelName",
+	"applicationMetaData.publicationCategoryBag",
+	"applicationMetaData.applicationStatusDescriptionText",
+	"applicationMetaData.entityStatusData.businessEntityStatusCategory",
+	"applicationMetaData.groupArtUnitNumber",
+]
+
+# 医药相关 CPC 分类号（必须带 * 通配符,精确码如 A61K 会被 WAF 拦截）
+# 规则: API 只接受星号通配符格式 — A61K* ✓ / A61K ✗
+MEDICAL_CPC_CODES = [
+	"A61K*",   # 医药/牙科/梳妆用配制品 (药物制剂)
+	"A61P*",   # 化合物或药物制剂的治疗活性
+	"C07D*",   # 杂环化合物 (绝大多数小分子药物)
+	"C07C*",   # 无环或碳环化合物
+	"C07H*",   # 糖类; 核苷酸; 核酸
+	"C07J*",   # 甾族化合物
+	"C07K*",   # 肽
+	"C12N*",   # 微生物或酶; 其组合物
+	"C12P*",   # 发酵或使用酶的方法
+	"C12Q*",   # 包含酶或微生物的测量或试验方法
+	"G01N33/50*",  # 生物材料的化学分析 (诊断)
+]
+
+
+def _ensure_wildcard(cpc_codes: list[str]) -> list[str]:
+	"""Auto-append ``*`` to CPC codes that don't already have one.
+
+	USPTO API requires wildcard suffix; exact codes like ``A61K`` (no ``*``)
+	are rejected by the WAF with an HTML challenge page.
+	"""
+	result: list[str] = []
+	for code in cpc_codes:
+		code = code.strip()
+		if not code:
+			continue
+		if not code.endswith("*"):
+			code = code + "*"
+		result.append(code)
+	return result if result else cpc_codes
+
 
 # ---------------------------------------------------------------------------
-#  force-flush  — 确保每条 print 立即出现在终端，不会因为缓冲让用户以为卡死
+#  force-flush
 # ---------------------------------------------------------------------------
 _print = print
 
@@ -63,23 +105,48 @@ def build_headers(cookie: str = "", extra_headers: dict[str, str] | None = None)
 	return headers
 
 
-def default_search_payload(query: str | None, application_number: str | None, limit: int) -> dict[str, Any]:
+def default_search_payload(
+	query: str | None,
+	application_number: str | None,
+	limit: int,
+	cpc_codes: list[str] | None = None,
+	art_units: list[str] | None = None,
+	facets: list[str] | None = None,
+) -> dict[str, Any]:
+	"""Build a search payload for the USPTO Patent Applications API.
+
+	Parameters
+	----------
+	cpc_codes : list[str] | None
+	    CPC classification codes to filter.  **Must include wildcard ``*``**
+	    suffix, e.g. ``["A61K*", "C07D*"]``.  Exact codes without ``*``
+	    (like ``A61K``) are rejected by the WAF with an HTML challenge page.
+	    Use :func:`_ensure_wildcard` to auto-append ``*`` if needed.
+	art_units : list[str] | None
+	    Group Art Unit numbers.  **Currently blocked by WAF** — kept for future use.
+	facets : list[str] | None
+	    Facet fields to request.  Must be non-empty for filters to work.
+	    Defaults to ``STANDARD_FACETS``.
+	"""
+	if facets is None:
+		facets = STANDARD_FACETS
+
+	filters: list[dict[str, Any]] = []
+	if application_number:
+		filters.append({"name": "applicationNumberText", "value": [application_number]})
+	if cpc_codes:
+		filters.append({"name": "applicationMetaData.cpcClassificationBag", "value": list(cpc_codes)})
+	if art_units:
+		filters.append({"name": "applicationMetaData.groupArtUnitNumber", "value": list(art_units)})
+
 	payload: dict[str, Any] = {
-		"q": query if query else None,
-		"filters": [],
+		"q": None if application_number else (query or ""),
+		"filters": filters,
 		"rangeFilters": [],
 		"pagination": {"offset": 0, "limit": limit},
 		"sort": [{"field": "applicationMetaData.filingDate", "order": "Desc"}],
-		"facets": [],
+		"facets": facets,
 	}
-	if application_number:
-		payload["q"] = None
-		payload["filters"] = [
-			{
-				"name": "applicationNumberText",
-				"value": [application_number],
-			}
-		]
 	return payload
 
 
@@ -583,6 +650,17 @@ def parse_args() -> argparse.Namespace:
 	parser.add_argument("--proxy-file", help="File with one ip:port proxy per line")
 	parser.add_argument("--use-free-proxies", action="store_true", help="Auto-fetch and rotate free proxies from multiple sources")
 	parser.add_argument("--proxy-test-url", default=PROXY_TEST_URL, help="URL used to validate proxies")
+	# ---- 医药专利过滤 ----
+	parser.add_argument(
+		"--medical-only", action="store_true",
+		help="Limit search to medical/pharma patents using 10 CPC wildcards: "
+		     "A61K*/A61P*/C07D*/C07C*/C07H*/C07J*/C07K*/C12N*/C12P*/C12Q*/G01N33/50*",
+	)
+	parser.add_argument("--cpc", action="append", default=[],
+		help="CPC classification filter (repeatable). Auto-appends * wildcard if missing. "
+		     "Examples: --cpc A61K --cpc C07D --cpc A61K31")
+	parser.add_argument("--art-unit", action="append", default=[],
+		help="Group Art Unit filter (repeatable). WARNING: may be blocked by WAF.")
 	return parser.parse_args()
 
 
@@ -753,12 +831,31 @@ def main() -> int:
 	else:
 		print("未配置代理，使用直连。")
 
+	# ---- Resolve CPC / Art Unit filters ----
+	cpc_codes: list[str] | None = None
+	art_units: list[str] | None = None
+
+	if args.medical_only:
+		cpc_codes = MEDICAL_CPC_CODES
+		print(f"医药专利模式：CPC 过滤 = {cpc_codes}")
+
+	if args.cpc:
+		# 显式 --cpc 覆盖 --medical-only 的默认值，自动补通配符
+		cpc_codes = _ensure_wildcard(list(args.cpc))
+	if args.art_unit:
+		art_units = list(args.art_unit)
+
 	# ---- Search ----
-	search_payload = default_search_payload(args.query, args.application_number, args.limit)
+	search_payload = default_search_payload(
+		args.query, args.application_number, args.limit,
+		cpc_codes=cpc_codes, art_units=art_units,
+	)
 
 	print(f"\n正在搜索 USPTO Patent File Wrapper ...")
 	print(f"  关键词: {args.query or '(无)'}")
 	print(f"  申请号: {args.application_number or '(无)'}")
+	print(f"  CPC 过滤: {cpc_codes or '(无)'}")
+	print(f"  Art Unit 过滤: {art_units or '(无)'}")
 	print(f"  返回条数: {args.limit}")
 	print(f"  请求 URL: {BASE_URL}{SEARCH_PATH}")
 
