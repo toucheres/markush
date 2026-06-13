@@ -1,7 +1,11 @@
 import argparse
 import json
 import sys
-from dataclasses import dataclass
+import random
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 import re
@@ -136,6 +140,9 @@ def extract_json_fragment(raw: str) -> Any:
 
 
 def parse_response_payload(raw: str, content_type: str) -> Any:
+	# 检测到 HTML 响应（被 WAF/CloudFront 拦截）视为失败
+	if raw.lstrip().lower().startswith("<!doctype") or raw.lstrip().lower().startswith("<html"):
+		return {"_html_detected": True, "_html_head": raw[:200]}
 	if "json" in content_type.lower():
 		parsed = extract_json_fragment(raw)
 		if parsed is not None:
@@ -306,7 +313,7 @@ def collect_downloads(documents_payload: Any) -> list[tuple[dict[str, Any], dict
 	return items
 
 
-def print_result(result: ProbeResult) -> None:
+def print_result(result: "ProbeResult") -> None:
 	marker = "PASS" if result.ok else "FAIL"
 	print(f"[{marker}] {result.url}")
 	print(f"  status: {result.status}")
@@ -315,6 +322,245 @@ def print_result(result: ProbeResult) -> None:
 		print("  payload:")
 		for line in summarize_payload(result.payload).splitlines():
 			print(f"    {line}")
+
+
+# ============================================================================
+#  Proxy pool  —  免费代理池，支持多源采集 + 验证 + 轮转
+# ============================================================================
+
+FREE_PROXY_SOURCES = [
+	"https://api.proxyscrape.com/v2/?request=getproxies&protocol=https&timeout=10000&country=all",
+	"https://www.proxy-list.download/api/v1/get?type=https",
+	"https://raw.githubusercontent.com/TheSpeedX/SOCKS-List/master/http.txt",
+	"https://api.proxyscrape.com/v2/?request=getproxies&protocol=http&timeout=10000&country=all",
+]
+
+PROXY_TEST_URL = "https://data.uspto.gov/assets/data/metadata.json"
+PROXY_VALIDATE_TIMEOUT = 5
+PROXY_MAX_POOL_SIZE = 30
+PROXY_MAX_VALIDATE = 200
+
+
+def _fetch_text(url: str, timeout: int = 10) -> str:
+	"""Fetch a URL and return decoded text (no proxy)."""
+	req = urllib.request.Request(url, headers={"User-Agent": "curl/8.0"})
+	try:
+		with urllib.request.urlopen(req, timeout=timeout) as resp:
+			return resp.read().decode("utf-8", errors="replace")
+	except Exception:
+		return ""
+
+
+def _parse_proxy_lines(text: str) -> list[str]:
+	"""Parse IP:PORT lines from plain-text proxy lists."""
+	proxies: list[str] = []
+	for line in text.splitlines():
+		line = line.strip()
+		if not line or line.startswith("#"):
+			continue
+		# 有些 JSON 源会返回 ["ip:port","ip:port"]
+		if line.startswith("[") and line.endswith("]"):
+			try:
+				items = json.loads(line)
+				for item in items:
+					if isinstance(item, str):
+						proxies.append(item.strip())
+			except json.JSONDecodeError:
+				pass
+			continue
+		# 纯文本 IP:PORT
+		if re.match(r"^\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3}:\d{2,5}$", line):
+			proxies.append(line)
+	return proxies
+
+
+def _validate_one_proxy(proxy: str, test_url: str, timeout: int) -> bool:
+	"""Test whether a proxy can complete an HTTPS request."""
+	proxy_url = f"http://{proxy}"
+	proxy_handler = urllib.request.ProxyHandler({"https": proxy_url, "http": proxy_url})
+	opener = urllib.request.build_opener(proxy_handler)
+	req = urllib.request.Request(test_url, headers={"User-Agent": "curl/8.0"})
+	try:
+		with opener.open(req, timeout=timeout) as resp:
+			return resp.status == 200
+	except Exception:
+		return False
+
+
+class ProxyPool:
+	"""Thread-safe rotating proxy pool."""
+
+	def __init__(self) -> None:
+		self._proxies: list[str] = []
+		self._index: int = 0
+		self._lock = threading.Lock()
+		self._total_fetched: int = 0
+		self._total_valid: int = 0
+
+	@property
+	def size(self) -> int:
+		with self._lock:
+			return len(self._proxies)
+
+	def fetch(self, max_proxies: int = PROXY_MAX_POOL_SIZE, verbose: bool = True) -> int:
+		"""Fetch proxies from all sources, validate, and add to pool."""
+		raw: list[str] = []
+		for src in FREE_PROXY_SOURCES:
+			if verbose:
+				print(f"  [proxy] 从 {src[:60]} 拉取 ...")
+			text = _fetch_text(src, timeout=12)
+			parsed = _parse_proxy_lines(text)
+			raw.extend(parsed)
+			if verbose:
+				print(f"         获取 {len(parsed)} 条")
+
+		# 去重
+		seen: set[str] = set()
+		unique: list[str] = []
+		for p in raw:
+			if p not in seen:
+				seen.add(p)
+				unique.append(p)
+
+		# 去重后随机抽样，避免验证全部几千条
+		if len(unique) > PROXY_MAX_VALIDATE:
+			unique = random.sample(unique, PROXY_MAX_VALIDATE)
+
+		self._total_fetched = len(unique)
+		if verbose:
+			print(f"  [proxy] 抽样 {len(unique)} 条，开始验证（超时 {PROXY_VALIDATE_TIMEOUT}s, {PROXY_MAX_POOL_SIZE} 并发）...")
+
+		# 并发验证
+		valid: list[str] = []
+		done = threading.Event()
+		valid_lock = threading.Lock()
+		with ThreadPoolExecutor(max_workers=PROXY_MAX_POOL_SIZE) as executor:
+			future_map = {executor.submit(_validate_one_proxy, p, PROXY_TEST_URL, PROXY_VALIDATE_TIMEOUT): p for p in unique}
+			for future in as_completed(future_map):
+				if done.is_set():
+					future.cancel()
+					continue
+				proxy = future_map[future]
+				try:
+					if future.result():
+						with valid_lock:
+							valid.append(proxy)
+							if len(valid) >= max_proxies:
+								done.set()
+				except Exception:
+					pass
+			# 取消剩余未完成的任务
+			for f in future_map:
+				f.cancel()
+
+		self._total_valid = len(valid)
+		with self._lock:
+			self._proxies = valid
+			self._index = 0
+
+		if verbose:
+			print(f"  [proxy] 验证通过 {len(valid)} 条（共检测 {len(unique)} 条）")
+		return len(valid)
+
+	def next(self) -> str | None:
+		"""Return next proxy in round-robin, or None if pool is empty."""
+		with self._lock:
+			if not self._proxies:
+				return None
+			proxy = self._proxies[self._index]
+			self._index = (self._index + 1) % len(self._proxies)
+			return proxy
+
+	def remove(self, proxy: str) -> None:
+		"""Remove a failed proxy from the pool."""
+		with self._lock:
+			try:
+				self._proxies.remove(proxy)
+			except ValueError:
+				pass
+			if self._index >= len(self._proxies):
+				self._index = 0
+
+	def stats(self) -> dict[str, int]:
+		with self._lock:
+			return {"size": len(self._proxies), "fetched": self._total_fetched, "valid": self._total_valid}
+
+
+# ---------------------------------------------------------------------------
+#  HTTP helpers with optional proxy
+# ---------------------------------------------------------------------------
+
+def _build_opener(proxy: str | None = None) -> urllib.request.OpenerDirector:
+	if proxy:
+		proxy_url = f"http://{proxy}"
+		return urllib.request.build_opener(urllib.request.ProxyHandler({"https": proxy_url, "http": proxy_url}))
+	return urllib.request.build_opener()
+
+
+def http_json_request_proxied(
+	url: str,
+	method: str = "GET",
+	payload: dict[str, Any] | None = None,
+	headers: dict[str, str] | None = None,
+	timeout: int = DEFAULT_TIMEOUT,
+	proxy: str | None = None,
+) -> ProbeResult:
+	"""Like http_json_request but routes through an optional proxy."""
+	body = None
+	if payload is not None:
+		body = json.dumps(payload).encode("utf-8")
+	opener = _build_opener(proxy)
+	request = urllib.request.Request(url=url, data=body, headers=headers or {}, method=method)
+	try:
+		with opener.open(request, timeout=timeout) as response:
+			raw = response.read().decode("utf-8", errors="replace")
+			content_type = response.headers.get("Content-Type", "")
+			parsed = parse_response_payload(raw, content_type)
+			# 检测 HTML 拦截（被 CloudFront / WAF 挡了）
+			html_detected = isinstance(parsed, dict) and parsed.get("_html_detected")
+			return ProbeResult(
+				name=method,
+				url=url,
+				ok=not html_detected,
+				status=getattr(response, "status", 200),
+				reason="HTML detected (WAF/blocked)" if html_detected else "OK",
+				payload=parsed,
+			)
+	except urllib.error.HTTPError as exc:
+		raw = exc.read().decode("utf-8", errors="replace")
+		parsed = parse_response_payload(raw, exc.headers.get("Content-Type", ""))
+		return ProbeResult(name=method, url=url, ok=False, status=exc.code, reason=f"HTTP {exc.code}", payload=parsed)
+	except urllib.error.URLError as exc:
+		return ProbeResult(name=method, url=url, ok=False, status=None, reason=f"URL error: {exc.reason}", payload=None)
+
+
+def download_binary_proxied(
+	url: str,
+	destination: Path,
+	headers: dict[str, str],
+	timeout: int,
+	proxy: str | None = None,
+) -> ProbeResult:
+	"""Like download_binary but routes through an optional proxy."""
+	request_headers = dict(headers)
+	request_headers.pop("Content-Type", None)
+	opener = _build_opener(proxy)
+	request = urllib.request.Request(url=url, headers=request_headers, method="GET")
+	try:
+		with opener.open(request, timeout=timeout) as response:
+			destination.parent.mkdir(parents=True, exist_ok=True)
+			with destination.open("wb") as fh:
+				fh.write(response.read())
+			return ProbeResult(
+				name="DOWNLOAD", url=url, ok=True, status=getattr(response, "status", 200),
+				reason=f"Saved to {destination}", payload={"path": str(destination)},
+			)
+	except urllib.error.HTTPError as exc:
+		return ProbeResult(name="DOWNLOAD", url=url, ok=False, status=exc.code, reason=f"HTTP {exc.code}", payload=None)
+	except urllib.error.URLError as exc:
+		return ProbeResult(name="DOWNLOAD", url=url, ok=False, status=None, reason=f"URL error: {exc.reason}", payload=None)
+	except (TimeoutError, socket.timeout):
+		return ProbeResult(name="DOWNLOAD", url=url, ok=False, status=None, reason=f"Timed out after {timeout}s", payload=None)
 
 
 def parse_args() -> argparse.Namespace:
@@ -332,6 +578,11 @@ def parse_args() -> argparse.Namespace:
 	parser.add_argument("--max-downloads", type=int, default=0, help="Maximum files to download per application, 0 means no limit")
 	parser.add_argument("--max-results", type=int, default=0, help="Maximum search results to process, 0 means no limit")
 	parser.add_argument("--batch", action="store_true", help="Process all search results (same as --max-results 0)")
+	parser.add_argument("--concurrency", "-c", type=int, default=3, help="Number of concurrent workers (default 3)")
+	parser.add_argument("--proxy", default="", help="Single proxy in ip:port format")
+	parser.add_argument("--proxy-file", help="File with one ip:port proxy per line")
+	parser.add_argument("--use-free-proxies", action="store_true", help="Auto-fetch and rotate free proxies from multiple sources")
+	parser.add_argument("--proxy-test-url", default=PROXY_TEST_URL, help="URL used to validate proxies")
 	return parser.parse_args()
 
 
@@ -343,58 +594,130 @@ def load_cookie(args: argparse.Namespace) -> str:
 
 def process_one_application(
 	application_number: str,
-	headers: dict[str, str],
+	base_headers: dict[str, str],
 	args: argparse.Namespace,
-	results: list[dict[str, Any]],
-) -> None:
-	"""Fetch detail, documents and optionally download files for a single application."""
-	print(f"    → 获取详情 {application_number} ...")
+	proxy_pool: "ProxyPool | None" = None,
+) -> list[dict[str, Any]]:
+	"""Fetch detail, documents and optionally download files for a single application.
+
+	Returns a list of result dicts (to be collected by the caller).
+	If `proxy_pool` is provided, proxies are used with automatic fallback.
+	"""
+	results: list[dict[str, Any]] = []
+
+	def _request_with_fallback(
+		url: str,
+		method: str = "GET",
+		payload: dict[str, Any] | None = None,
+		headers: dict[str, str] | None = None,
+	) -> ProbeResult:
+		"""Try direct, then proxies, returning first successful result."""
+		# 1. 直连
+		result = http_json_request_proxied(url, method, payload, headers, args.timeout, proxy=None)
+		if result.ok:
+			return result
+		if not proxy_pool or proxy_pool.size == 0:
+			return result
+		# 2. 轮转代理
+		tried: set[str] = set()
+		for _ in range(min(proxy_pool.size, 8)):
+			proxy = proxy_pool.next()
+			if proxy is None or proxy in tried:
+				continue
+			tried.add(proxy)
+			result = http_json_request_proxied(url, method, payload, headers, args.timeout, proxy=proxy)
+			if result.ok:
+				return result
+			proxy_pool.remove(proxy)
+		return result
+
+	def _download_with_fallback(url: str, destination: Path, headers: dict[str, str]) -> ProbeResult:
+		"""Download with proxy fallback."""
+		result = download_binary_proxied(url, destination, headers, args.timeout, proxy=None)
+		if result.ok or not proxy_pool or proxy_pool.size == 0:
+			return result
+		tried: set[str] = set()
+		for _ in range(min(proxy_pool.size, 5)):
+			proxy = proxy_pool.next()
+			if proxy is None or proxy in tried:
+				continue
+			tried.add(proxy)
+			result = download_binary_proxied(url, destination, headers, args.timeout, proxy=proxy)
+			if result.ok:
+				return result
+			proxy_pool.remove(proxy)
+		return result
+
+	# ---- Detail ----
 	detail_url = f"{BASE_URL}{DETAIL_PATH.format(application_number=application_number)}"
-	detail_result = http_json_request(
-		url=detail_url,
-		method="GET",
-		headers=headers,
-		timeout=args.timeout,
-	)
-	print(f"--- Application {application_number} detail ---")
-	print_result(detail_result)
+	detail_result = _request_with_fallback(url=detail_url, method="GET", headers=base_headers)
+	print(f"[{application_number}] 详情 {detail_result.status} {'OK' if detail_result.ok else 'FAIL'}")
 	results.append(detail_result.__dict__)
 
-	print(f"    → 获取文档列表 {application_number} ...")
-	documents_url = f"{BASE_URL}{DOCUMENTS_PATH.format(application_number=application_number)}"
-	documents_result = http_json_request(
-		url=documents_url,
-		method="GET",
-		headers=headers,
-		timeout=args.timeout,
-	)
-	print(f"--- Application {application_number} documents ---")
-	print_result(documents_result)
-	results.append(documents_result.__dict__)
+	# ---- Documents ----
+	documents_result: ProbeResult = ProbeResult(name="GET", url="", ok=False, status=None, reason="skipped")
+	if detail_result.ok:
+		documents_url = f"{BASE_URL}{DOCUMENTS_PATH.format(application_number=application_number)}"
+		documents_result = _request_with_fallback(url=documents_url, method="GET", headers=base_headers)
+		print(f"[{application_number}] 文档列表 {documents_result.status} {'OK' if documents_result.ok else 'FAIL'}")
+		results.append(documents_result.__dict__)
 
+	# ---- Downloads ----
 	if args.download and documents_result.ok:
 		download_dir = Path(args.download_dir) / application_number
 		selected_mimes = {item.upper() for item in args.download_mime}
 		download_items = collect_downloads(documents_result.payload)
 		if selected_mimes:
 			download_items = [
-				(document, option)
-				for document, option in download_items
-				if str(option.get("mimeTypeIdentifier") or "").upper() in selected_mimes
+				(doc, opt) for doc, opt in download_items
+				if str(opt.get("mimeTypeIdentifier") or "").upper() in selected_mimes
 			]
 		if args.max_downloads > 0:
 			download_items = download_items[: args.max_downloads]
 		if not download_items:
-			print(f"\nNo matching download items for {application_number}.")
+			print(f"[{application_number}] 无匹配下载项")
 		else:
 			for index, (document, option) in enumerate(download_items, start=1):
 				download_url = str(option.get("downloadUrl"))
 				file_name = build_download_filename(document, option, index)
 				destination = download_dir / file_name
-				result = download_binary(download_url, destination, headers=headers, timeout=args.timeout)
-				print()
-				print_result(result)
-				results.append(result.__dict__)
+				dl_result = _download_with_fallback(download_url, destination, base_headers)
+				print(f"[{application_number}] 下载 {index}/{len(download_items)} {'OK' if dl_result.ok else 'FAIL'} {file_name}")
+				results.append(dl_result.__dict__)
+
+	return results
+
+
+# ---- Thread-safe result collector ----
+_results_lock = threading.Lock()
+_all_results: list[dict[str, Any]] = []
+
+
+def _thread_worker(
+	app_num: str,
+	idx: int,
+	total: int,
+	base_headers: dict[str, str],
+	args: argparse.Namespace,
+	proxy_pool: "ProxyPool | None",
+) -> int:
+	"""Worker function executed by ThreadPoolExecutor."""
+	print(f"  [{idx}/{total}] 开始处理 {app_num}")
+	try:
+		batch = process_one_application(app_num, base_headers, args, proxy_pool)
+		with _results_lock:
+			_all_results.extend(batch)
+		print(f"  [{idx}/{total}] 完成 {app_num}（{len(batch)} 条结果）")
+		return 0
+	except Exception as exc:
+		print(f"  [{idx}/{total}] 异常 {app_num}: {exc}")
+		return 1
+
+
+def _load_proxy_list(path: str) -> list[str]:
+	"""Load verified proxy list from a text file."""
+	text = Path(path).read_text(encoding="utf-8")
+	return [line.strip() for line in text.splitlines() if re.match(r"^\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3}:\d{2,5}$", line.strip())]
 
 
 def main() -> int:
@@ -402,35 +725,75 @@ def main() -> int:
 	cookie = load_cookie(args)
 	headers = build_headers(cookie=cookie)
 
-	# ---- 兜底超时：防止 TCP 握手阶段无限等待 ----
 	socket.setdefaulttimeout(args.timeout)
 
-	search_payload = default_search_payload(args.query, args.application_number, args.limit)
-	results: list[dict[str, Any]] = []
+	# ---- Proxy setup ----
+	proxy_pool: ProxyPool | None = None
+	if args.proxy:
+		# 单代理模式：构造最小代理池
+		proxy_pool = ProxyPool()
+		proxy_pool._proxies = [args.proxy]
+		print(f"使用指定代理: {args.proxy}")
+	elif args.proxy_file:
+		proxies = _load_proxy_list(args.proxy_file)
+		if proxies:
+			proxy_pool = ProxyPool()
+			proxy_pool._proxies = proxies
+			print(f"从文件加载 {len(proxies)} 个代理: {args.proxy_file}")
+		else:
+			print("代理文件无有效条目，将使用直连。")
+	elif args.use_free_proxies:
+		print("采集免费代理 ...")
+		proxy_pool = ProxyPool()
+		proxy_pool.fetch(verbose=True)
+		if proxy_pool.size == 0:
+			print("警告：未找到可用免费代理，将使用直连。")
+		else:
+			print(f"代理池就绪：{proxy_pool.size} 个可用代理")
+	else:
+		print("未配置代理，使用直连。")
 
-	print(f"正在搜索 USPTO Patent File Wrapper ...")
+	# ---- Search ----
+	search_payload = default_search_payload(args.query, args.application_number, args.limit)
+
+	print(f"\n正在搜索 USPTO Patent File Wrapper ...")
 	print(f"  关键词: {args.query or '(无)'}")
 	print(f"  申请号: {args.application_number or '(无)'}")
 	print(f"  返回条数: {args.limit}")
 	print(f"  请求 URL: {BASE_URL}{SEARCH_PATH}")
 
-	search_result = http_json_request(
+	# ---- Search (直连优先，代理回退) ----
+	search_result = http_json_request_proxied(
 		url=f"{BASE_URL}{SEARCH_PATH}",
 		method="POST",
 		payload=search_payload,
 		headers=headers,
 		timeout=args.timeout,
+		proxy=None,  # 搜索阶段先直连
 	)
+	if not search_result.ok and proxy_pool and proxy_pool.size > 0:
+		print("  直连搜索失败，尝试代理 ...")
+		tried: set[str] = set()
+		for _ in range(min(proxy_pool.size, 5)):
+			proxy = proxy_pool.next()
+			if proxy is None or proxy in tried:
+				continue
+			tried.add(proxy)
+			search_result = http_json_request_proxied(
+				url=f"{BASE_URL}{SEARCH_PATH}", method="POST", payload=search_payload,
+				headers=headers, timeout=args.timeout, proxy=proxy,
+			)
+			if search_result.ok:
+				break
+			proxy_pool.remove(proxy)
 	print("--- Search 结果 ---")
 	print_result(search_result)
-	results.append(search_result.__dict__)
+	_all_results.append(search_result.__dict__)
 
 	# Determine which application numbers to process.
 	if args.application_number:
-		# Single application mode — exact lookup, backward compatible.
 		application_numbers = [args.application_number]
 	else:
-		# Batch mode — extract all application numbers from search results.
 		all_numbers = extract_application_numbers(search_result.payload)
 		if args.max_results > 0:
 			application_numbers = all_numbers[: args.max_results]
@@ -441,18 +804,32 @@ def main() -> int:
 		print("\nNo application number available for detail/documents probe.")
 	else:
 		total = len(application_numbers)
-		for idx, application_number in enumerate(application_numbers, start=1):
-			print(f"\n{'=' * 60}")
-			print(f"Processing {idx}/{total}: {application_number}")
-			print(f"{'=' * 60}")
-			process_one_application(application_number, headers, args, results)
+		workers = max(1, min(args.concurrency, total))
+		print(f"\n开始并发处理 {total} 个申请号（{workers} 线程）...")
+
+		with ThreadPoolExecutor(max_workers=workers) as executor:
+			futures = {
+				executor.submit(_thread_worker, app_num, idx, total, headers, args, proxy_pool): app_num
+				for idx, app_num in enumerate(application_numbers, start=1)
+			}
+			for future in as_completed(futures):
+				app_num = futures[future]
+				try:
+					future.result()
+				except Exception as exc:
+					print(f"  Worker 崩溃 ({app_num}): {exc}")
+
+		if proxy_pool:
+			stats = proxy_pool.stats()
+			print(f"\n代理统计: 池剩余 {stats['size']} / 采集 {stats['fetched']} / 验证通过 {stats['valid']}")
 
 	if args.save_json:
 		output_path = Path(args.save_json)
-		output_path.write_text(json.dumps(results, ensure_ascii=False, indent=2), encoding="utf-8")
+		output_path.write_text(json.dumps(_all_results, ensure_ascii=False, indent=2), encoding="utf-8")
 		print(f"\nSaved results to {output_path}")
 
-	return 0 if all(item["ok"] for item in results) else 1
+	all_ok = all(item.get("ok", True) for item in _all_results if isinstance(item, dict))
+	return 0 if all_ok else 1
 
 
 if __name__ == "__main__":
